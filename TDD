@@ -1,0 +1,1937 @@
+# Academic Blog E2E Technical Design Document
+
+**Version 1.0 - Production Implementation Specification**  
+**Date: October 2025**  
+**Status: Ready for Implementation**
+
+## Executive Summary
+
+This document specifies a complete end-to-end automated content curation system that transforms external articles into published blog posts with zero manual intervention. The system prioritizes deterministic quality, elegant presentation, and complete automation while maintaining production-grade reliability at personal-scale infrastructure.
+
+**Key Deliverables:**
+
+- URL input → Published article in <30 seconds
+- 95%+ extraction accuracy for academic content
+- Zero-touch publishing pipeline
+- Production-grade monitoring and error recovery
+
+-----
+
+## 1. System Architecture
+
+### 1.1 High-Level Architecture
+
+```mermaid
+graph TB
+    subgraph "Ingestion Layer"
+        A[URL Input] --> B[Queue Manager]
+        B --> C[Scraper Service]
+    end
+    
+    subgraph "Processing Layer"
+        C --> D[Content Extractor]
+        D --> E[Normalizer]
+        E --> F[Transformer]
+    end
+    
+    subgraph "Storage Layer"
+        F --> G[PostgreSQL]
+        G --> H[Full-Text Search]
+        C --> I[Archive Storage]
+    end
+    
+    subgraph "Presentation Layer"
+        G --> J[Next.js App]
+        J --> K[Edge CDN]
+    end
+```
+
+### 1.2 Technology Stack (2025 Best Practices)
+
+```yaml
+Infrastructure:
+  Platform: Vercel
+  Database: Supabase (PostgreSQL 15+)
+  Storage: Cloudflare R2
+  Queue: Vercel KV (Redis-compatible)
+  
+Application:
+  Framework: Next.js 15.0.1
+  Runtime: Node.js 20 LTS
+  Language: TypeScript 5.3
+  Styling: Tailwind CSS 3.4
+  
+Content Processing:
+  Extraction: Readability.js + Custom Rules
+  HTML Parser: JSDOM + Cheerio
+  NLP: Compromise.js (deterministic)
+  
+Monitoring:
+  Logging: Vercel Logs
+  Analytics: Vercel Analytics
+  Error Tracking: Sentry
+```
+
+### 1.3 Infrastructure Decision Matrix
+
+|Component|Choice       |Rationale                                        |Alternative      |
+|---------|-------------|-------------------------------------------------|-----------------|
+|Hosting  |Vercel       |Zero-config Next.js deployment, automatic scaling|Netlify, Railway |
+|Database |Supabase     |Built-in full-text search, generous free tier    |PlanetScale, Neon|
+|Queue    |Vercel KV    |Integrated with deployment platform              |Upstash Queue    |
+|Storage  |Cloudflare R2|S3-compatible, no egress fees                    |Vercel Blob      |
+
+-----
+
+## 2. Content Ingestion Pipeline
+
+### 2.1 Entry Point API Specification
+
+```typescript
+// /app/api/ingest/route.ts
+interface IngestRequest {
+  url: string;                    // Required: Article URL
+  priority?: 'immediate' | 'queue'; // Default: 'immediate'
+  metadata?: {
+    category?: string;
+    tags?: string[];
+    notes?: string;
+  };
+}
+
+interface IngestResponse {
+  status: 'processing' | 'completed' | 'failed';
+  articleId?: string;
+  processingTime?: number;
+  error?: {
+    code: string;
+    message: string;
+    retryable: boolean;
+  };
+}
+```
+
+### 2.2 Scraping Service Implementation
+
+```typescript
+// /lib/scraper/ScraperService.ts
+import { Page } from 'playwright-chromium';
+import { JSDOM } from 'jsdom';
+import { Readability } from '@mozilla/readability';
+
+export class ScraperService {
+  private readonly rules: Map<string, ExtractionRule>;
+  private readonly defaultHeaders = {
+    'User-Agent': 'AcademicBlogBot/1.0 (+https://yourdomain.com/bot)',
+    'Accept': 'text/html,application/xhtml+xml',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Cache-Control': 'no-cache',
+  };
+
+  async scrape(url: string): Promise<RawContent> {
+    // Phase 1: Initial fetch with retry logic
+    const html = await this.fetchWithRetry(url, {
+      maxAttempts: 3,
+      backoff: 'exponential',
+      timeout: 10000,
+    });
+
+    // Phase 2: JavaScript rendering if needed
+    if (this.requiresJavaScript(url, html)) {
+      return await this.scrapeWithBrowser(url);
+    }
+
+    // Phase 3: Apply domain-specific rules
+    const rule = this.getRuleForDomain(new URL(url).hostname);
+    
+    return {
+      html,
+      url,
+      timestamp: new Date(),
+      rule: rule?.name || 'default',
+      headers: await this.extractMetadata(html),
+    };
+  }
+
+  private async scrapeWithBrowser(url: string): Promise<RawContent> {
+    // Use Playwright for JS-heavy sites
+    const browser = await chromium.launch({
+      headless: true,
+      args: ['--disable-blink-features=AutomationControlled']
+    });
+    
+    const page = await browser.newPage();
+    
+    // Set realistic viewport
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    
+    // Navigate with network idle wait
+    await page.goto(url, { 
+      waitUntil: 'networkidle',
+      timeout: 30000 
+    });
+    
+    // Wait for main content indicators
+    await this.waitForContent(page);
+    
+    const html = await page.content();
+    await browser.close();
+    
+    return { html, url, timestamp: new Date() };
+  }
+
+  private async waitForContent(page: Page): Promise<void> {
+    // Wait for common content indicators
+    const selectors = [
+      'article', 
+      '[role="main"]',
+      '.entry-content',
+      '#main-content'
+    ];
+    
+    await Promise.race(
+      selectors.map(sel => 
+        page.waitForSelector(sel, { timeout: 5000 }).catch(() => null)
+      )
+    );
+  }
+}
+```
+
+### 2.3 Extraction Rules Engine
+
+```typescript
+// /lib/extractor/RuleEngine.ts
+interface ExtractionRule {
+  name: string;
+  domain: string;
+  selectors: {
+    title: string[];
+    author: string[];
+    date: string[];
+    content: string[];
+    remove: string[];
+  };
+  transforms?: {
+    cleanAuthors?: (text: string) => string;
+    parseDate?: (text: string) => Date;
+    normalizeContent?: (html: string) => string;
+  };
+}
+
+export const EXTRACTION_RULES: ExtractionRule[] = [
+  {
+    name: 'stanford-plato',
+    domain: 'plato.stanford.edu',
+    selectors: {
+      title: ['h1', '.entry-title'],
+      author: ['.author', '.editor', '#aueditor'],
+      date: ['.pubinfo time', '.published'],
+      content: ['#main-text', '#preamble', '.entry-content'],
+      remove: [
+        '.navigation',
+        '#toc',
+        '.sidebar',
+        'script',
+        'style',
+        '.references',
+        '[role="navigation"]'
+      ]
+    },
+    transforms: {
+      cleanAuthors: (text) => text.replace(/^by\s+/i, ''),
+      parseDate: (text) => {
+        // Handle Stanford's various date formats
+        const parsed = new Date(text);
+        return isNaN(parsed.getTime()) ? new Date() : parsed;
+      }
+    }
+  },
+  // Add more domain-specific rules
+];
+```
+
+### 2.4 Content Extraction Pipeline
+
+```typescript
+// /lib/extractor/ContentExtractor.ts
+export class ContentExtractor {
+  private readability: typeof Readability;
+  
+  async extract(raw: RawContent): Promise<ExtractedContent> {
+    const dom = new JSDOM(raw.html, { url: raw.url });
+    const document = dom.window.document;
+    
+    // Phase 1: Pre-processing cleanup
+    this.removeUnwantedElements(document);
+    this.fixRelativeUrls(document, raw.url);
+    
+    // Phase 2: Primary extraction with Readability.js
+    const reader = new this.readability(document);
+    const article = reader.parse();
+    
+    if (!article || article.textContent.length < 500) {
+      // Fallback to custom extraction
+      return this.customExtraction(document, raw);
+    }
+    
+    // Phase 3: Post-processing enhancement
+    return {
+      title: this.cleanTitle(article.title),
+      content: this.enhanceContent(article.content),
+      textContent: article.textContent,
+      excerpt: article.excerpt || this.generateExcerpt(article.textContent),
+      author: this.extractAuthor(document) || article.byline,
+      publishDate: this.extractDate(document),
+      length: article.length,
+      metadata: {
+        language: article.lang || 'en',
+        direction: article.dir || 'ltr',
+        siteName: article.siteName
+      }
+    };
+  }
+
+  private removeUnwantedElements(doc: Document): void {
+    // Remove scripts, styles, and common boilerplate
+    const selectorsToRemove = [
+      'script',
+      'style', 
+      'noscript',
+      'iframe',
+      '.advertisement',
+      '#cookie-notice',
+      '[class*="popup"]',
+      '[class*="modal"]',
+      '[id*="newsletter"]',
+      'aside.sidebar',
+      'nav',
+      'header nav',
+      'footer'
+    ];
+    
+    selectorsToRemove.forEach(selector => {
+      doc.querySelectorAll(selector).forEach(el => el.remove());
+    });
+  }
+
+  private fixRelativeUrls(doc: Document, baseUrl: string): void {
+    const base = new URL(baseUrl);
+    
+    // Fix all relative URLs
+    doc.querySelectorAll('[href]').forEach(el => {
+      const href = el.getAttribute('href');
+      if (href && !href.startsWith('http') && !href.startsWith('#')) {
+        el.setAttribute('href', new URL(href, base).toString());
+      }
+    });
+    
+    doc.querySelectorAll('[src]').forEach(el => {
+      const src = el.getAttribute('src');
+      if (src && !src.startsWith('http') && !src.startsWith('data:')) {
+        el.setAttribute('src', new URL(src, base).toString());
+      }
+    });
+  }
+
+  private enhanceContent(html: string): string {
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    
+    // Enhance blockquotes
+    doc.querySelectorAll('blockquote').forEach(quote => {
+      quote.classList.add('academic-quote');
+    });
+    
+    // Mark citations
+    doc.querySelectorAll('cite, .citation').forEach(cite => {
+      cite.classList.add('academic-citation');
+    });
+    
+    // Improve code blocks
+    doc.querySelectorAll('pre code').forEach(code => {
+      code.classList.add('hljs'); // For highlight.js
+    });
+    
+    return dom.serialize();
+  }
+}
+```
+
+-----
+
+## 3. Content Processing & Normalization
+
+### 3.1 Content Normalizer
+
+```typescript
+// /lib/processor/ContentNormalizer.ts
+export class ContentNormalizer {
+  private readonly rules: NormalizationRule[] = [
+    // Heading hierarchy normalization
+    {
+      name: 'normalize-headings',
+      apply: (doc: Document) => {
+        // Never use h1 in content (reserved for article title)
+        doc.querySelectorAll('h1').forEach(h1 => {
+          const h2 = doc.createElement('h2');
+          h2.innerHTML = h1.innerHTML;
+          h1.replaceWith(h2);
+        });
+        
+        // Ensure proper heading hierarchy
+        this.enforceHeadingHierarchy(doc);
+      }
+    },
+    
+    // Paragraph structure
+    {
+      name: 'paragraph-structure',
+      apply: (doc: Document) => {
+        // Merge adjacent text nodes
+        this.mergeAdjacentTextNodes(doc);
+        
+        // Ensure minimum paragraph length
+        doc.querySelectorAll('p').forEach(p => {
+          if (p.textContent.trim().length < 20) {
+            p.remove();
+          }
+        });
+      }
+    },
+    
+    // Academic formatting
+    {
+      name: 'academic-formatting',
+      apply: (doc: Document) => {
+        // Format footnotes
+        this.normalizeFootnotes(doc);
+        
+        // Standardize citations
+        this.standardizeCitations(doc);
+        
+        // Handle mathematical notation
+        this.processMathNotation(doc);
+      }
+    }
+  ];
+
+  normalize(html: string): NormalizedContent {
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    
+    // Apply all normalization rules
+    this.rules.forEach(rule => rule.apply(doc));
+    
+    return {
+      html: dom.serialize(),
+      structure: this.extractStructure(doc),
+      metrics: this.calculateMetrics(doc)
+    };
+  }
+
+  private extractStructure(doc: Document): ContentStructure {
+    return {
+      headings: Array.from(doc.querySelectorAll('h2, h3, h4')).map(h => ({
+        level: parseInt(h.tagName[1]),
+        text: h.textContent.trim(),
+        id: this.generateHeadingId(h.textContent)
+      })),
+      paragraphs: doc.querySelectorAll('p').length,
+      lists: doc.querySelectorAll('ul, ol').length,
+      blockquotes: doc.querySelectorAll('blockquote').length,
+      codeBlocks: doc.querySelectorAll('pre code').length
+    };
+  }
+
+  private calculateMetrics(doc: Document): ContentMetrics {
+    const text = doc.body.textContent || '';
+    const words = text.trim().split(/\s+/).length;
+    
+    return {
+      wordCount: words,
+      readingTime: Math.ceil(words / 250), // 250 words per minute
+      complexity: this.calculateComplexity(text),
+      academicScore: this.calculateAcademicScore(doc)
+    };
+  }
+}
+```
+
+### 3.2 Content Transformer
+
+```typescript
+// /lib/processor/ContentTransformer.ts
+export class ContentTransformer {
+  transform(
+    normalized: NormalizedContent, 
+    metadata: ExtractedMetadata
+  ): TransformedArticle {
+    return {
+      // Core content
+      title: this.processTitle(metadata.title),
+      content: this.finalizeContent(normalized.html),
+      excerpt: this.generateExcerpt(normalized),
+      
+      // Metadata
+      author: metadata.author || 'Unknown Author',
+      publishedAt: metadata.publishDate || new Date(),
+      originalUrl: metadata.url,
+      readingTime: normalized.metrics.readingTime,
+      wordCount: normalized.metrics.wordCount,
+      
+      // Organization
+      categories: this.autoCategorizе(normalized),
+      tags: this.extractKeywords(normalized),
+      
+      // Content features
+      toc: this.generateTableOfContents(normalized.structure),
+      highlights: this.extractKeyPoints(normalized),
+      
+      // Technical
+      contentHash: this.generateContentHash(normalized.html),
+      quality: this.calculateQualityScore(normalized),
+      
+      // Attribution
+      attribution: {
+        source: new URL(metadata.url).hostname,
+        originalTitle: metadata.title,
+        url: metadata.url,
+        accessedAt: new Date()
+      }
+    };
+  }
+
+  private autoCategorizе(content: NormalizedContent): string[] {
+    const categories = [];
+    const text = content.html.toLowerCase();
+    
+    // Academic category detection
+    const categoryPatterns = {
+      'Philosophy': /philosophy|philosophical|metaphysics|epistemology|ethics/gi,
+      'Science': /scientific|hypothesis|experiment|research|methodology/gi,
+      'Mathematics': /mathematical|theorem|proof|equation|formula/gi,
+      'History': /historical|history|century|period|civilization/gi,
+      'Technology': /technology|software|algorithm|computing|digital/gi,
+    };
+    
+    for (const [category, pattern] of Object.entries(categoryPatterns)) {
+      const matches = text.match(pattern);
+      if (matches && matches.length > 3) {
+        categories.push(category);
+      }
+    }
+    
+    return categories.length > 0 ? categories : ['Uncategorized'];
+  }
+
+  private extractKeywords(content: NormalizedContent): string[] {
+    // Use TF-IDF for keyword extraction
+    const tfidf = new TFIDF();
+    tfidf.addDocument(content.html);
+    
+    const keywords = [];
+    tfidf.listTerms(0).forEach((item, index) => {
+      if (index < 10 && item.tfidf > 0.1) {
+        keywords.push(item.term);
+      }
+    });
+    
+    return keywords;
+  }
+
+  private generateContentHash(html: string): string {
+    return createHash('sha256').update(html).digest('hex');
+  }
+
+  private calculateQualityScore(content: NormalizedContent): number {
+    let score = 0;
+    
+    // Length score (0-25 points)
+    const words = content.metrics.wordCount;
+    if (words > 500) score += Math.min(25, words / 100);
+    
+    // Structure score (0-25 points)
+    if (content.structure.headings.length > 2) score += 10;
+    if (content.structure.paragraphs > 5) score += 10;
+    if (content.structure.lists > 0) score += 5;
+    
+    // Academic score (0-25 points)
+    score += Math.min(25, content.metrics.academicScore * 25);
+    
+    // Complexity score (0-25 points)
+    const complexity = content.metrics.complexity;
+    if (complexity > 0.3 && complexity < 0.7) score += 25;
+    else if (complexity > 0.2 && complexity < 0.8) score += 15;
+    
+    return Math.min(100, score) / 100; // Normalize to 0-1
+  }
+}
+```
+
+-----
+
+## 4. Database Design & Storage
+
+### 4.1 PostgreSQL Schema
+
+```sql
+-- Enable required extensions
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS "pg_trgm"; -- For fuzzy text search
+CREATE EXTENSION IF NOT EXISTS "unaccent"; -- For accent-insensitive search
+
+-- Main articles table
+CREATE TABLE articles (
+  -- Identifiers
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  slug VARCHAR(255) UNIQUE NOT NULL,
+  
+  -- Content
+  title TEXT NOT NULL,
+  content JSONB NOT NULL, -- Structured content tree
+  html TEXT NOT NULL, -- Rendered HTML cache
+  text_content TEXT NOT NULL, -- Plain text for search
+  excerpt TEXT,
+  
+  -- Metadata
+  original_url TEXT UNIQUE NOT NULL,
+  content_hash VARCHAR(64) UNIQUE NOT NULL,
+  author VARCHAR(255),
+  published_at TIMESTAMPTZ,
+  imported_at TIMESTAMPTZ DEFAULT NOW(),
+  last_modified TIMESTAMPTZ DEFAULT NOW(),
+  
+  -- Metrics
+  reading_time INTEGER NOT NULL DEFAULT 0,
+  word_count INTEGER NOT NULL DEFAULT 0,
+  quality_score DECIMAL(3,2) CHECK (quality_score >= 0 AND quality_score <= 1),
+  view_count INTEGER DEFAULT 0,
+  
+  -- Status
+  status VARCHAR(20) NOT NULL DEFAULT 'draft' 
+    CHECK (status IN ('draft', 'published', 'archived', 'processing')),
+  processing_notes TEXT,
+  
+  -- Search optimization
+  search_vector tsvector GENERATED ALWAYS AS (
+    setweight(to_tsvector('english', COALESCE(title, '')), 'A') ||
+    setweight(to_tsvector('english', COALESCE(author, '')), 'B') ||
+    setweight(to_tsvector('english', COALESCE(text_content, '')), 'C') ||
+    setweight(to_tsvector('english', COALESCE(excerpt, '')), 'D')
+  ) STORED,
+  
+  -- Timestamps
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Categories with hierarchical structure
+CREATE TABLE categories (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  name VARCHAR(100) UNIQUE NOT NULL,
+  slug VARCHAR(100) UNIQUE NOT NULL,
+  description TEXT,
+  parent_id UUID REFERENCES categories(id) ON DELETE CASCADE,
+  display_order INTEGER DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Tags for flexible categorization
+CREATE TABLE tags (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  name VARCHAR(50) UNIQUE NOT NULL,
+  slug VARCHAR(50) UNIQUE NOT NULL,
+  usage_count INTEGER DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Many-to-many relationships
+CREATE TABLE article_categories (
+  article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+  category_id UUID REFERENCES categories(id) ON DELETE CASCADE,
+  is_primary BOOLEAN DEFAULT FALSE,
+  PRIMARY KEY (article_id, category_id)
+);
+
+CREATE TABLE article_tags (
+  article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+  tag_id UUID REFERENCES tags(id) ON DELETE CASCADE,
+  relevance_score DECIMAL(3,2) DEFAULT 1.0,
+  auto_generated BOOLEAN DEFAULT TRUE,
+  PRIMARY KEY (article_id, tag_id)
+);
+
+-- Knowledge graph relationships
+CREATE TABLE article_relationships (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  source_article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+  target_article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+  relationship_type VARCHAR(50) NOT NULL 
+    CHECK (relationship_type IN ('references', 'contradicts', 'extends', 'related', 'series')),
+  strength DECIMAL(3,2) CHECK (strength >= 0 AND strength <= 1),
+  evidence JSONB, -- Contextual evidence for relationship
+  auto_detected BOOLEAN DEFAULT TRUE,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  UNIQUE(source_article_id, target_article_id, relationship_type)
+);
+
+-- Processing queue
+CREATE TABLE processing_queue (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  url TEXT NOT NULL,
+  priority VARCHAR(20) DEFAULT 'normal',
+  status VARCHAR(20) DEFAULT 'pending'
+    CHECK (status IN ('pending', 'processing', 'completed', 'failed', 'retry')),
+  attempts INTEGER DEFAULT 0,
+  max_attempts INTEGER DEFAULT 3,
+  metadata JSONB,
+  error_log JSONB,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  processed_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ
+);
+
+-- Raw content archive
+CREATE TABLE raw_content_archive (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+  original_html TEXT,
+  original_text TEXT,
+  headers JSONB,
+  scrape_metadata JSONB,
+  file_path TEXT, -- R2 storage path
+  size_bytes BIGINT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Performance indexes
+CREATE INDEX idx_articles_status ON articles(status) WHERE status = 'published';
+CREATE INDEX idx_articles_published ON articles(published_at DESC) WHERE status = 'published';
+CREATE INDEX idx_articles_search ON articles USING GIN(search_vector);
+CREATE INDEX idx_articles_slug ON articles(slug);
+CREATE INDEX idx_articles_quality ON articles(quality_score DESC) WHERE status = 'published';
+CREATE INDEX idx_articles_content_hash ON articles(content_hash);
+
+CREATE INDEX idx_relationships_source ON article_relationships(source_article_id);
+CREATE INDEX idx_relationships_target ON article_relationships(target_article_id);
+CREATE INDEX idx_relationships_type ON article_relationships(relationship_type);
+
+CREATE INDEX idx_queue_status ON processing_queue(status, priority, created_at);
+CREATE INDEX idx_tags_name ON tags(name);
+CREATE INDEX idx_categories_slug ON categories(slug);
+
+-- Full-text search function
+CREATE OR REPLACE FUNCTION search_articles(
+  search_query TEXT,
+  limit_count INTEGER DEFAULT 10,
+  offset_count INTEGER DEFAULT 0
+)
+RETURNS TABLE(
+  id UUID,
+  title TEXT,
+  excerpt TEXT,
+  author VARCHAR,
+  published_at TIMESTAMPTZ,
+  rank REAL
+) AS $$
+BEGIN
+  RETURN QUERY
+  SELECT 
+    a.id,
+    a.title,
+    a.excerpt,
+    a.author,
+    a.published_at,
+    ts_rank_cd(a.search_vector, query) AS rank
+  FROM 
+    articles a,
+    plainto_tsquery('english', search_query) query
+  WHERE 
+    a.search_vector @@ query
+    AND a.status = 'published'
+  ORDER BY 
+    rank DESC,
+    a.published_at DESC
+  LIMIT limit_count
+  OFFSET offset_count;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Update trigger for updated_at
+CREATE OR REPLACE FUNCTION update_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER update_articles_updated_at
+  BEFORE UPDATE ON articles
+  FOR EACH ROW
+  EXECUTE FUNCTION update_updated_at();
+```
+
+### 4.2 Supabase Configuration
+
+```typescript
+// /lib/db/supabase.ts
+import { createClient } from '@supabase/supabase-js';
+
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_KEY!;
+
+// Client-side client
+export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+
+// Server-side admin client
+export const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
+  auth: {
+    autoRefreshToken: false,
+    persistSession: false
+  }
+});
+
+// Type-safe database queries
+export interface Database {
+  public: {
+    Tables: {
+      articles: {
+        Row: Article;
+        Insert: Omit<Article, 'id' | 'created_at' | 'updated_at'>;
+        Update: Partial<Article>;
+      };
+      // ... other tables
+    };
+    Functions: {
+      search_articles: {
+        Args: { search_query: string; limit_count?: number; offset_count?: number };
+        Returns: SearchResult[];
+      };
+    };
+  };
+}
+```
+
+-----
+
+## 5. Frontend Implementation
+
+### 5.1 Next.js App Structure
+
+```
+/app
+├── (routes)
+│   ├── page.tsx                 # Home/Latest articles
+│   ├── article/
+│   │   └── [slug]/
+│   │       ├── page.tsx         # Article detail
+│   │       └── loading.tsx      # Loading skeleton
+│   ├── category/
+│   │   └── [slug]/
+│   │       └── page.tsx         # Category archive
+│   ├── search/
+│   │   └── page.tsx            # Search interface
+│   └── graph/
+│       └── page.tsx            # Knowledge graph
+├── api/
+│   ├── ingest/
+│   │   └── route.ts            # Content ingestion endpoint
+│   ├── articles/
+│   │   ├── route.ts            # Articles CRUD
+│   │   └── [id]/
+│   │       └── route.ts        # Single article operations
+│   └── search/
+│       └── route.ts            # Search API
+├── components/
+│   ├── article/
+│   │   ├── ArticleContent.tsx
+│   │   ├── ArticleHeader.tsx
+│   │   └── TableOfContents.tsx
+│   ├── layout/
+│   │   ├── Header.tsx
+│   │   ├── Footer.tsx
+│   │   └── Navigation.tsx
+│   └── ui/
+│       ├── Button.tsx
+│       ├── Card.tsx
+│       └── Typography.tsx
+└── lib/
+    ├── scraper/
+    ├── extractor/
+    ├── processor/
+    └── db/
+```
+
+### 5.2 Design System Implementation
+
+```typescript
+// /app/globals.css
+@import 'tailwindcss/base';
+@import 'tailwindcss/components';
+@import 'tailwindcss/utilities';
+
+@layer base {
+  :root {
+    /* Color System */
+    --color-background: 255 255 255; /* white */
+    --color-foreground: 10 10 10; /* near black */
+    --color-muted: 115 115 115; /* gray */
+    --color-accent: 0 102 204; /* blue */
+    --color-border: 229 229 229; /* light gray */
+    
+    /* Typography Scale */
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-serif: 'Crimson Text', Georgia, serif;
+    
+    /* Spacing */
+    --space-xs: 0.5rem;
+    --space-sm: 1rem;
+    --space-md: 1.5rem;
+    --space-lg: 2rem;
+    --space-xl: 3rem;
+    --space-2xl: 4rem;
+    
+    /* Content Width */
+    --content-width: 680px;
+    --wide-width: 1200px;
+  }
+  
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --color-background: 18 18 18;
+      --color-foreground: 250 250 250;
+      --color-muted: 161 161 161;
+      --color-accent: 99 179 255;
+      --color-border: 38 38 38;
+    }
+  }
+}
+
+@layer components {
+  /* Article Typography */
+  .prose-academic {
+    @apply text-lg leading-relaxed;
+    
+    /* Headings */
+    h2 {
+      @apply text-2xl font-semibold mt-12 mb-4 text-foreground;
+    }
+    
+    h3 {
+      @apply text-xl font-medium mt-8 mb-3 text-foreground;
+    }
+    
+    /* Paragraphs */
+    p {
+      @apply mb-6 text-foreground/90;
+    }
+    
+    /* Blockquotes */
+    blockquote {
+      @apply border-l-4 border-accent/30 pl-4 my-8 italic;
+    }
+    
+    /* Lists */
+    ul, ol {
+      @apply my-6 ml-6;
+    }
+    
+    li {
+      @apply mb-2;
+    }
+    
+    /* Code */
+    code {
+      @apply bg-muted/10 px-1 py-0.5 rounded text-sm;
+    }
+    
+    pre code {
+      @apply block p-4 bg-muted/5 rounded-lg overflow-x-auto;
+    }
+    
+    /* Links */
+    a {
+      @apply text-accent underline-offset-2 hover:underline;
+    }
+  }
+  
+  /* Attribution */
+  .attribution {
+    @apply mt-16 pt-8 border-t border-border text-sm text-muted;
+  }
+}
+```
+
+### 5.3 Article Display Component
+
+```typescript
+// /app/components/article/ArticleContent.tsx
+'use client';
+
+import { useEffect, useState } from 'react';
+import { Article } from '@/lib/types';
+import TableOfContents from './TableOfContents';
+import ArticleHeader from './ArticleHeader';
+
+interface ArticleContentProps {
+  article: Article;
+}
+
+export default function ArticleContent({ article }: ArticleContentProps) {
+  const [activeSection, setActiveSection] = useState<string>('');
+  
+  useEffect(() => {
+    // Track scroll position for TOC highlighting
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            setActiveSection(entry.target.id);
+          }
+        });
+      },
+      { rootMargin: '-100px 0px -70% 0px' }
+    );
+    
+    document.querySelectorAll('h2[id], h3[id]').forEach((heading) => {
+      observer.observe(heading);
+    });
+    
+    return () => observer.disconnect();
+  }, []);
+  
+  return (
+    <article className="min-h-screen">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          {/* Table of Contents - Desktop */}
+          <aside className="hidden lg:block lg:col-span-3">
+            <div className="sticky top-24">
+              <TableOfContents 
+                headings={article.toc}
+                activeSection={activeSection}
+              />
+            </div>
+          </aside>
+          
+          {/* Main Content */}
+          <main className="lg:col-span-9 max-w-prose mx-auto w-full">
+            <ArticleHeader
+              title={article.title}
+              author={article.author}
+              publishedAt={article.publishedAt}
+              readingTime={article.readingTime}
+              categories={article.categories}
+            />
+            
+            {/* Article Body */}
+            <div 
+              className="prose-academic"
+              dangerouslySetInnerHTML={{ __html: article.html }}
+            />
+            
+            {/* Attribution */}
+            <footer className="attribution">
+              <p>Originally published at{' '}
+                <a 
+                  href={article.originalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium"
+                >
+                  {article.attribution.source}
+                </a>
+              </p>
+              <p className="text-xs mt-2">
+                Accessed on {new Date(article.attribution.accessedAt).toLocaleDateString()}
+              </p>
+            </footer>
+            
+            {/* Related Articles */}
+            {article.relatedArticles?.length > 0 && (
+              <section className="mt-12 pt-8 border-t border-border">
+                <h2 className="text-xl font-semibold mb-4">Related Articles</h2>
+                <div className="space-y-4">
+                  {article.relatedArticles.map((related) => (
+                    <RelatedArticleCard key={related.id} article={related} />
+                  ))}
+                </div>
+              </section>
+            )}
+          </main>
+        </div>
+      </div>
+    </article>
+  );
+}
+```
+
+-----
+
+## 6. API Implementation
+
+### 6.1 Content Ingestion API
+
+```typescript
+// /app/api/ingest/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
+import { ScraperService } from '@/lib/scraper/ScraperService';
+import { ContentExtractor } from '@/lib/extractor/ContentExtractor';
+import { ContentNormalizer } from '@/lib/processor/ContentNormalizer';
+import { ContentTransformer } from '@/lib/processor/ContentTransformer';
+import { ArticleRepository } from '@/lib/db/ArticleRepository';
+import { QueueService } from '@/lib/queue/QueueService';
+
+const IngestSchema = z.object({
+  url: z.string().url(),
+  priority: z.enum(['immediate', 'queue']).default('immediate'),
+  metadata: z.object({
+    category: z.string().optional(),
+    tags: z.array(z.string()).optional(),
+    notes: z.string().optional(),
+  }).optional(),
+});
+
+export async function POST(request: NextRequest) {
+  try {
+    // Validate input
+    const body = await request.json();
+    const input = IngestSchema.parse(body);
+    
+    // Check for duplicate
+    const existing = await ArticleRepository.findByUrl(input.url);
+    if (existing) {
+      return NextResponse.json({
+        status: 'completed',
+        articleId: existing.id,
+        message: 'Article already exists',
+      });
+    }
+    
+    // Process based on priority
+    if (input.priority === 'queue') {
+      const jobId = await QueueService.enqueue({
+        type: 'article-ingest',
+        payload: input,
+      });
+      
+      return NextResponse.json({
+        status: 'processing',
+        jobId,
+        message: 'Article queued for processing',
+      });
+    }
+    
+    // Immediate processing
+    const startTime = Date.now();
+    
+    // Step 1: Scrape
+    const scraper = new ScraperService();
+    const rawContent = await scraper.scrape(input.url);
+    
+    // Step 2: Extract
+    const extractor = new ContentExtractor();
+    const extracted = await extractor.extract(rawContent);
+    
+    // Step 3: Normalize
+    const normalizer = new ContentNormalizer();
+    const normalized = normalizer.normalize(extracted.content);
+    
+    // Step 4: Transform
+    const transformer = new ContentTransformer();
+    const article = transformer.transform(normalized, {
+      ...extracted,
+      url: input.url,
+      ...input.metadata,
+    });
+    
+    // Step 5: Store
+    const savedArticle = await ArticleRepository.create(article);
+    
+    // Step 6: Archive raw content
+    await ArchiveService.store(savedArticle.id, rawContent);
+    
+    // Step 7: Build relationships
+    await RelationshipService.buildRelationships(savedArticle);
+    
+    const processingTime = Date.now() - startTime;
+    
+    return NextResponse.json({
+      status: 'completed',
+      articleId: savedArticle.id,
+      slug: savedArticle.slug,
+      processingTime,
+      quality: savedArticle.qualityScore,
+    });
+    
+  } catch (error) {
+    console.error('Ingestion error:', error);
+    
+    // Determine if retryable
+    const retryable = error.code === 'TIMEOUT' || 
+                     error.code === 'NETWORK_ERROR';
+    
+    return NextResponse.json({
+      status: 'failed',
+      error: {
+        code: error.code || 'UNKNOWN',
+        message: error.message,
+        retryable,
+      },
+    }, { status: 500 });
+  }
+}
+```
+
+### 6.2 Search API
+
+```typescript
+// /app/api/search/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
+import { supabase } from '@/lib/db/supabase';
+
+const SearchSchema = z.object({
+  query: z.string().min(1).max(100),
+  limit: z.number().min(1).max(50).default(10),
+  offset: z.number().min(0).default(0),
+  filters: z.object({
+    categories: z.array(z.string()).optional(),
+    tags: z.array(z.string()).optional(),
+    dateRange: z.object({
+      from: z.string().datetime().optional(),
+      to: z.string().datetime().optional(),
+    }).optional(),
+  }).optional(),
+});
+
+export async function GET(request: NextRequest) {
+  try {
+    const searchParams = request.nextUrl.searchParams;
+    const input = SearchSchema.parse({
+      query: searchParams.get('q'),
+      limit: parseInt(searchParams.get('limit') || '10'),
+      offset: parseInt(searchParams.get('offset') || '0'),
+    });
+    
+    // Use PostgreSQL full-text search
+    const { data, error } = await supabase.rpc('search_articles', {
+      search_query: input.query,
+      limit_count: input.limit,
+      offset_count: input.offset,
+    });
+    
+    if (error) throw error;
+    
+    // Apply additional filters if needed
+    let results = data;
+    
+    if (input.filters?.categories) {
+      // Filter by categories
+      results = results.filter(article => 
+        article.categories.some(cat => 
+          input.filters.categories.includes(cat)
+        )
+      );
+    }
+    
+    return NextResponse.json({
+      results,
+      total: results.length,
+      query: input.query,
+    });
+    
+  } catch (error) {
+    console.error('Search error:', error);
+    return NextResponse.json(
+      { error: 'Search failed' },
+      { status: 500 }
+    );
+  }
+}
+```
+
+-----
+
+## 7. Deployment & Operations
+
+### 7.1 Environment Configuration
+
+```bash
+# .env.local
+# Vercel/Next.js
+NODE_ENV=development
+NEXT_PUBLIC_BASE_URL=http://localhost:3000
+
+# Supabase
+NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-key
+SUPABASE_SERVICE_KEY=your-service-key
+
+# Cloudflare R2
+R2_ACCOUNT_ID=your-account-id
+R2_ACCESS_KEY_ID=your-access-key
+R2_SECRET_ACCESS_KEY=your-secret-key
+R2_BUCKET_NAME=article-archive
+
+# Vercel KV (Redis)
+KV_URL=your-kv-url
+KV_REST_API_URL=your-kv-rest-url
+KV_REST_API_TOKEN=your-kv-token
+KV_REST_API_READ_ONLY_TOKEN=your-kv-readonly-token
+
+# Sentry
+NEXT_PUBLIC_SENTRY_DSN=your-sentry-dsn
+SENTRY_AUTH_TOKEN=your-sentry-auth-token
+
+# Feature Flags
+ENABLE_BROWSER_SCRAPING=true
+ENABLE_AUTO_CATEGORIZATION=true
+ENABLE_KNOWLEDGE_GRAPH=true
+```
+
+### 7.2 Vercel Deployment Configuration
+
+```json
+// vercel.json
+{
+  "framework": "nextjs",
+  "buildCommand": "npm run build",
+  "devCommand": "npm run dev",
+  "installCommand": "npm install",
+  "regions": ["iad1"],
+  "functions": {
+    "app/api/ingest/route.ts": {
+      "maxDuration": 60,
+      "memory": 1024
+    },
+    "app/api/search/route.ts": {
+      "maxDuration": 10
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/process-queue",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/cleanup",
+      "schedule": "0 3 * * *"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store, max-age=0"
+        }
+      ]
+    },
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "X-XSS-Protection",
+          "value": "1; mode=block"
+        }
+      ]
+    }
+  ]
+}
+```
+
+### 7.3 CI/CD Pipeline
+
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  DATABASE_URL: ${{ secrets.DATABASE_URL }}
+  NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '20'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Run type checking
+        run: npm run type-check
+      
+      - name: Run linting
+        run: npm run lint
+      
+      - name: Run tests
+        run: npm run test
+      
+      - name: Run E2E tests
+        run: npm run test:e2e
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Deploy to Vercel
+        uses: amondnet/vercel-action@v25
+        with:
+          vercel-token: ${{ secrets.VERCEL_TOKEN }}
+          vercel-org-id: ${{ secrets.VERCEL_ORG_ID }}
+          vercel-project-id: ${{ secrets.VERCEL_PROJECT_ID }}
+          vercel-args: '--prod'
+```
+
+-----
+
+## 8. Monitoring & Observability
+
+### 8.1 Error Tracking & Logging
+
+```typescript
+// /lib/monitoring/Logger.ts
+import * as Sentry from '@sentry/nextjs';
+
+export class Logger {
+  static init() {
+    Sentry.init({
+      dsn: process.env.NEXT_PUBLIC_SENTRY_DSN,
+      environment: process.env.NODE_ENV,
+      tracesSampleRate: 1.0,
+      beforeSend(event, hint) {
+        // Filter sensitive data
+        if (event.request?.cookies) {
+          delete event.request.cookies;
+        }
+        return event;
+      },
+    });
+  }
+  
+  static log(level: 'info' | 'warn' | 'error', message: string, meta?: any) {
+    const logEntry = {
+      timestamp: new Date().toISOString(),
+      level,
+      message,
+      ...meta,
+    };
+    
+    console.log(JSON.stringify(logEntry));
+    
+    if (level === 'error') {
+      Sentry.captureException(new Error(message), {
+        extra: meta,
+      });
+    }
+  }
+  
+  static async trackEvent(name: string, properties?: any) {
+    // Track custom events
+    Sentry.addBreadcrumb({
+      message: name,
+      category: 'custom',
+      level: 'info',
+      data: properties,
+    });
+  }
+}
+```
+
+### 8.2 Health Check Endpoint
+
+```typescript
+// /app/api/health/route.ts
+import { NextResponse } from 'next/server';
+import { supabase } from '@/lib/db/supabase';
+import { redis } from '@/lib/cache/redis';
+
+export async function GET() {
+  const checks = {
+    status: 'healthy',
+    timestamp: new Date().toISOString(),
+    checks: {
+      database: 'unknown',
+      cache: 'unknown',
+      storage: 'unknown',
+    },
+  };
+  
+  // Check database
+  try {
+    const { error } = await supabase.from('articles').select('id').limit(1);
+    checks.checks.database = error ? 'unhealthy' : 'healthy';
+  } catch {
+    checks.checks.database = 'unhealthy';
+  }
+  
+  // Check cache
+  try {
+    await redis.ping();
+    checks.checks.cache = 'healthy';
+  } catch {
+    checks.checks.cache = 'unhealthy';
+  }
+  
+  // Determine overall status
+  const allHealthy = Object.values(checks.checks).every(s => s === 'healthy');
+  checks.status = allHealthy ? 'healthy' : 'degraded';
+  
+  return NextResponse.json(checks, {
+    status: allHealthy ? 200 : 503,
+  });
+}
+```
+
+-----
+
+## 9. Testing Strategy
+
+### 9.1 Unit Tests
+
+```typescript
+// /tests/unit/extractor.test.ts
+import { ContentExtractor } from '@/lib/extractor/ContentExtractor';
+
+describe('ContentExtractor', () => {
+  let extractor: ContentExtractor;
+  
+  beforeEach(() => {
+    extractor = new ContentExtractor();
+  });
+  
+  it('should extract article from Stanford Philosophy', async () => {
+    const html = readFixture('stanford-philosophy.html');
+    const result = await extractor.extract({
+      html,
+      url: 'https://plato.stanford.edu/entries/consciousness/',
+    });
+    
+    expect(result.title).toBe('Consciousness');
+    expect(result.author).toContain('Van Gulick');
+    expect(result.textContent.length).toBeGreaterThan(1000);
+  });
+  
+  it('should handle malformed HTML gracefully', async () => {
+    const html = '<div>Broken <p>HTML';
+    const result = await extractor.extract({ html, url: 'test.com' });
+    
+    expect(result).toBeDefined();
+    expect(result.textContent).toContain('Broken HTML');
+  });
+});
+```
+
+### 9.2 Integration Tests
+
+```typescript
+// /tests/integration/pipeline.test.ts
+import { POST } from '@/app/api/ingest/route';
+
+describe('Article Ingestion Pipeline', () => {
+  it('should ingest and process article end-to-end', async () => {
+    const request = new Request('http://localhost:3000/api/ingest', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: 'https://plato.stanford.edu/entries/consciousness/',
+      }),
+    });
+    
+    const response = await POST(request);
+    const data = await response.json();
+    
+    expect(response.status).toBe(200);
+    expect(data.status).toBe('completed');
+    expect(data.articleId).toBeDefined();
+    expect(data.quality).toBeGreaterThan(0.7);
+  });
+});
+```
+
+### 9.3 E2E Tests
+
+```typescript
+// /tests/e2e/article-flow.spec.ts
+import { test, expect } from '@playwright/test';
+
+test.describe('Article Reading Flow', () => {
+  test('should display article with proper formatting', async ({ page }) => {
+    await page.goto('/article/consciousness-introduction');
+    
+    // Check article elements
+    await expect(page.locator('h1')).toContainText('Consciousness');
+    await expect(page.locator('.reading-time')).toBeVisible();
+    await expect(page.locator('.prose-academic')).toBeVisible();
+    
+    // Check TOC functionality
+    await page.click('text=Historical Development');
+    await expect(page).toHaveURL(/#historical-development/);
+    
+    // Check attribution
+    await expect(page.locator('.attribution')).toContainText('Stanford');
+  });
+});
+```
+
+-----
+
+## 10. Performance Optimization
+
+### 10.1 Caching Strategy
+
+```typescript
+// /lib/cache/CacheManager.ts
+import { unstable_cache } from 'next/cache';
+import { redis } from './redis';
+
+export class CacheManager {
+  // Article content cache (1 hour)
+  static getArticle = unstable_cache(
+    async (slug: string) => {
+      return await ArticleRepository.findBySlug(slug);
+    },
+    ['article'],
+    {
+      revalidate: 3600,
+      tags: ['article'],
+    }
+  );
+  
+  // Search results cache (5 minutes)
+  static async cacheSearchResults(query: string, results: any) {
+    const key = `search:${createHash('md5').update(query).digest('hex')}`;
+    await redis.setex(key, 300, JSON.stringify(results));
+  }
+  
+  // Invalidation
+  static async invalidateArticle(slug: string) {
+    revalidateTag('article');
+    revalidatePath(`/article/${slug}`);
+  }
+}
+```
+
+### 10.2 Database Query Optimization
+
+```sql
+-- Materialized view for popular articles
+CREATE MATERIALIZED VIEW popular_articles AS
+SELECT 
+  a.id,
+  a.slug,
+  a.title,
+  a.excerpt,
+  a.author,
+  a.published_at,
+  a.reading_time,
+  a.view_count,
+  array_agg(DISTINCT c.name) AS categories,
+  array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL) AS tags
+FROM articles a
+LEFT JOIN article_categories ac ON a.id = ac.article_id
+LEFT JOIN categories c ON ac.category_id = c.id
+LEFT JOIN article_tags at ON a.id = at.article_id
+LEFT JOIN tags t ON at.tag_id = t.id
+WHERE a.status = 'published'
+  AND a.published_at > NOW() - INTERVAL '30 days'
+GROUP BY a.id
+ORDER BY a.view_count DESC
+LIMIT 100;
+
+-- Refresh schedule
+CREATE OR REPLACE FUNCTION refresh_popular_articles()
+RETURNS void AS $$
+BEGIN
+  REFRESH MATERIALIZED VIEW CONCURRENTLY popular_articles;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Call via cron job every hour
+```
+
+-----
+
+## 11. Security Considerations
+
+### 11.1 Input Validation
+
+```typescript
+// /lib/security/Validator.ts
+import { z } from 'zod';
+import DOMPurify from 'isomorphic-dompurify';
+
+export class SecurityValidator {
+  // URL validation with whitelist
+  static validateUrl(url: string): boolean {
+    const allowedDomains = [
+      'plato.stanford.edu',
+      'arxiv.org',
+      'nature.com',
+      // Add more trusted domains
+    ];
+    
+    try {
+      const parsed = new URL(url);
+      return allowedDomains.some(domain => 
+        parsed.hostname.endsWith(domain)
+      );
+    } catch {
+      return false;
+    }
+  }
+  
+  // HTML sanitization
+  static sanitizeHtml(html: string): string {
+    return DOMPurify.sanitize(html, {
+      ALLOWED_TAGS: [
+        'p', 'br', 'strong', 'em', 'u', 'h2', 'h3', 'h4',
+        'blockquote', 'q', 'a', 'ul', 'ol', 'li', 'code', 
+        'pre', 'cite', 'figure', 'figcaption'
+      ],
+      ALLOWED_ATTR: ['href', 'title', 'target', 'rel', 'id', 'class'],
+      ALLOW_DATA_ATTR: false,
+    });
+  }
+  
+  // Rate limiting
+  static async checkRateLimit(ip: string): Promise<boolean> {
+    const key = `rate:${ip}`;
+    const count = await redis.incr(key);
+    
+    if (count === 1) {
+      await redis.expire(key, 60); // 1 minute window
+    }
+    
+    return count <= 10; // 10 requests per minute
+  }
+}
+```
+
+### 11.2 Content Security Policy
+
+```typescript
+// /app/layout.tsx
+export const metadata: Metadata = {
+  title: 'Academic Blog',
+  description: 'Curated academic content',
+  other: {
+    'Content-Security-Policy': [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://vercel.live",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: https:",
+      "font-src 'self' data:",
+      "connect-src 'self' https://*.supabase.co",
+      "frame-ancestors 'none'",
+    ].join('; '),
+  },
+};
+```
+
+-----
+
+## 12. Operational Runbook
+
+### 12.1 Deployment Checklist
+
+```bash
+# Pre-deployment
+□ Run test suite: npm test
+□ Type check: npm run type-check  
+□ Lint check: npm run lint
+□ Build locally: npm run build
+□ Check environment variables
+□ Review database migrations
+
+# Deployment
+□ Push to main branch
+□ Verify GitHub Actions pass
+□ Check Vercel deployment
+□ Test production URL
+
+# Post-deployment
+□ Verify health endpoint
+□ Check error tracking
+□ Monitor performance metrics
+□ Test critical user flows
+□ Update status page
+```
+
+### 12.2 Troubleshooting Guide
+
+|Issue             |Diagnosis                                      |Resolution                               |
+|------------------|-----------------------------------------------|-----------------------------------------|
+|Scraping fails    |Check network logs, verify URL accessibility   |Retry with browser mode, check robots.txt|
+|Low quality scores|Review extraction rules, check content length  |Adjust quality thresholds, update rules  |
+|Slow processing   |Monitor pipeline stages, check database queries|Add caching, optimize queries            |
+|High error rate   |Check Sentry logs, review error patterns       |Fix identified issues, add retry logic   |
+
+### 12.3 Maintenance Tasks
+
+```bash
+# Daily
+- Review error logs
+- Check processing queue
+- Monitor quality scores
+
+# Weekly  
+- Update extraction rules
+- Review failed ingestions
+- Analyze search queries
+
+# Monthly
+- Database optimization
+- Archive old content
+- Update dependencies
+- Performance review
+```
+
+-----
+
+## 13. Cost Analysis
+
+### 13.1 Infrastructure Costs (Monthly)
+
+|Service      |Tier|Estimated Usage|Cost         |
+|-------------|----|---------------|-------------|
+|Vercel       |Pro |1M requests    |$20          |
+|Supabase     |Free|<500MB         |$0           |
+|Cloudflare R2|Free|<10GB          |$0           |
+|Vercel KV    |Free|<30k requests  |$0           |
+|**Total**    |    |               |**$20/month**|
+
+### 13.2 Scaling Considerations
+
+- At 100 articles/day: Stay within free tiers
+- At 1000 articles/day: ~$50/month
+- At 10000 articles/day: ~$200/month (need dedicated infrastructure)
+
+-----
+
+## 14. Future Enhancements
+
+### Phase 1 (Immediate)
+
+- [ ] Basic ingestion pipeline
+- [ ] Content display
+- [ ] Search functionality
+
+### Phase 2 (Week 2-3)
+
+- [ ] Knowledge graph
+- [ ] Smart categorization
+- [ ] Quality scoring
+
+### Phase 3 (Month 2)
+
+- [ ] ML-based extraction
+- [ ] Advanced deduplication
+- [ ] API for external access
+
+### Phase 4 (Month 3+)
+
+- [ ] Multi-language support
+- [ ] Collaborative features
+- [ ] Mobile app
+
+-----
+
+## Appendix A: Quick Start Commands
+
+```bash
+# Clone and setup
+git clone https://github.com/yourusername/academic-blog.git
+cd academic-blog
+npm install
+
+# Environment setup
+cp .env.example .env.local
+# Edit .env.local with your credentials
+
+# Database setup
+npm run db:push
+npm run db:seed
+
+# Development
+npm run dev
+
+# Test ingestion
+curl -X POST http://localhost:3000/api/ingest \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://plato.stanford.edu/entries/consciousness/"}'
+
+# Production build
+npm run build
+npm start
+
+# Deploy to Vercel
+vercel --prod
+```
+
+## Appendix B: Dependencies
+
+```json
+{
+  "dependencies": {
+    "@mozilla/readability": "^0.5.0",
+    "@supabase/supabase-js": "^2.39.0",
+    "@vercel/kv": "^1.0.0",
+    "cheerio": "^1.0.0-rc.12",
+    "compromise": "^14.12.0",
+    "jsdom": "^23.0.0",
+    "next": "^15.0.1",
+    "playwright-chromium": "^1.40.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "tailwindcss": "^3.4.0",
+    "typescript": "^5.3.0",
+    "zod": "^3.22.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.40.0",
+    "@types/node": "^20.10.0",
+    "@types/react": "^18.2.0",
+    "eslint": "^8.55.0",
+    "prettier": "^3.1.0",
+    "vitest": "^1.0.0"
+  }
+}
+```
+
+-----
+
+**Document Status:** Complete and ready for implementation
+**Last Updated:** October 2025
+**Version:** 1.0.0
